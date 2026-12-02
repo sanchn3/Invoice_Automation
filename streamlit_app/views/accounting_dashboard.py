@@ -523,7 +523,7 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
 
         else:
             # ── Filter row ─────────────────────────────────────────────────
-            _client_names = sorted(
+            _client_opts = sorted(
                 {ci.get("client_name", "") for ci in all_pipeline} - {""}
             )
             # Build week options: last 8 Mon–Sun weeks + All + Custom
@@ -546,13 +546,11 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
             _week_opts.append("Custom range")
 
             _fc1, _fc2, _fc3 = st.columns([1.4, 1.6, 2.2])
-            _f_clients = _fc1.multiselect(
-                "Client", _client_names, placeholder="All clients", key="qb_f_clients"
-            )
+            _f_clients = _fc1.multiselect("Client", _client_opts, key="qb_f_client", placeholder="All clients")
             _f_week = _fc2.selectbox("Week", _week_opts, key="qb_f_week")
             _f_sort = _fc3.selectbox(
                 "Sort",
-                ["Date (newest first)", "Review first", "Invoice # (oldest first)"],
+                ["Date (newest first)", "Invoice # (oldest first)", "Review first"],
                 key="qb_f_sort",
             )
 
@@ -581,13 +579,16 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                 _filtered = [ci for ci in _filtered if ci.get("invoice_date", "")[:10] >= _f_from.isoformat()]
             if _f_to:
                 _filtered = [ci for ci in _filtered if ci.get("invoice_date", "")[:10] <= _f_to.isoformat()]
-            if _f_sort == "Review first":
+            if _f_sort == "Invoice # (oldest first)":
+                def _inv_num_key(ci):
+                    val = ci.get("quickbooks_invoice_number", "")
+                    try:
+                        return int(val)
+                    except (ValueError, TypeError):
+                        return val
+                _filtered = sorted(_filtered, key=_inv_num_key)
+            elif _f_sort == "Review first":
                 _filtered = sorted(_filtered, key=lambda ci: 0 if ci["id"] in _review_ids else 1)
-            elif _f_sort == "Invoice # (oldest first)":
-                _filtered = sorted(
-                    _filtered,
-                    key=lambda ci: ci.get("quickbooks_invoice_number") or "",
-                )
 
             if not all_pipeline:
                 st.info("No invoices awaiting review or export.")

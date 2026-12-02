@@ -237,7 +237,7 @@ def generate_csv(
                 try:
                     dm.update_email_log(pi["email_intake_id"], {"status": "exported_to_qb"})
                 except KeyError:
-                    pass  # email log may not exist on this server instance — skip
+                    pass  # email log may be gone — skip
 
     # Record the export batch (includes CSV content for re-download even if file is lost)
     batch_id = str(uuid.uuid4())
