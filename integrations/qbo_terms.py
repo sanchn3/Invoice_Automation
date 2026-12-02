@@ -28,18 +28,19 @@ def get_term_ref(client, net_days: int, dm=None) -> dict | None:
     # Fetch all terms from QBO
     rows = client.query("SELECT Id, Name, DueDays FROM Term WHERE Active = true")
 
-    # Match by DueDays first, then by name containing the number
+    # Match exact name first ("Net 30") to avoid ambiguous DueDays matches
+    # e.g. both "Net 30" and "1% 10 Net 30" have DueDays=30 — name match is unambiguous.
+    target_name = f"Net {net_days}"
     for row in rows:
-        if row.get("DueDays") == net_days:
+        if row.get("Name", "").strip().lower() == target_name.lower():
             ref = {"value": row["Id"], "name": row["Name"]}
             if dm:
                 dm.update_qbo_cache({"term_ids": {cache_key: ref}})
             return ref
 
-    # Fallback: match "Net 30" style names
-    target_name = f"Net {net_days}"
+    # Fallback: match by DueDays (picks first result — may not be "Net 30")
     for row in rows:
-        if row.get("Name", "").strip().lower() == target_name.lower():
+        if row.get("DueDays") == net_days:
             ref = {"value": row["Id"], "name": row["Name"]}
             if dm:
                 dm.update_qbo_cache({"term_ids": {cache_key: ref}})

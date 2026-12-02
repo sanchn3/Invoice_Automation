@@ -526,25 +526,61 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
             _client_names = sorted(
                 {ci.get("client_name", "") for ci in all_pipeline} - {""}
             )
-            _fc1, _fc2, _fc3, _fc4 = st.columns([1.4, 1.2, 1.2, 2.2])
+            # Build week options: last 8 Mon–Sun weeks + All + Custom
+            _today = date.today()
+            _this_mon = _today - timedelta(days=_today.weekday())
+            _week_opts = ["All dates"]
+            _week_ranges: dict[str, tuple[date, date]] = {}
+            for _w in range(8):
+                _wmon = _this_mon - timedelta(weeks=_w)
+                _wsun = _wmon + timedelta(days=6)
+                _label = (
+                    f"This week  ({_wmon.strftime('%b %d')} – {_wsun.strftime('%b %d')})"
+                    if _w == 0
+                    else f"Last week  ({_wmon.strftime('%b %d')} – {_wsun.strftime('%b %d')})"
+                    if _w == 1
+                    else f"{_wmon.strftime('%b %d')} – {_wsun.strftime('%b %d')}"
+                )
+                _week_opts.append(_label)
+                _week_ranges[_label] = (_wmon, _wsun)
+            _week_opts.append("Custom range")
+
+            _fc1, _fc2, _fc3 = st.columns([1.4, 1.6, 2.2])
             _f_clients = _fc1.multiselect(
                 "Client", _client_names, placeholder="All clients", key="qb_f_clients"
             )
-            _f_from   = _fc2.date_input("From", value=None, key="qb_f_from")
-            _f_to     = _fc3.date_input("To",   value=None, key="qb_f_to")
-            _f_sort   = _fc4.selectbox(
+            _f_week = _fc2.selectbox("Week", _week_opts, key="qb_f_week")
+            _f_sort = _fc3.selectbox(
                 "Sort",
                 ["Date (newest first)", "Review first", "Invoice # (oldest first)"],
                 key="qb_f_sort",
             )
 
+            # Custom range expander shown only when selected
+            _f_from: date | None = None
+            _f_to:   date | None = None
+            if _f_week == "Custom range":
+                _cr1, _cr2 = st.columns(2)
+                _f_from = _cr1.date_input(
+                    "From",
+                    value=_today - timedelta(days=6),
+                    key="qb_f_from",
+                )
+                _f_to = _cr2.date_input(
+                    "To",
+                    value=_today,
+                    key="qb_f_to",
+                )
+            elif _f_week in _week_ranges:
+                _f_from, _f_to = _week_ranges[_f_week]
+
             _filtered = all_pipeline
             if _f_clients:
                 _filtered = [ci for ci in _filtered if ci.get("client_name") in _f_clients]
             if _f_from:
-                _filtered = [ci for ci in _filtered if ci.get("invoice_date", "") >= str(_f_from)]
+                _filtered = [ci for ci in _filtered if ci.get("invoice_date", "")[:10] >= _f_from.isoformat()]
             if _f_to:
-                _filtered = [ci for ci in _filtered if ci.get("invoice_date", "") <= str(_f_to)]
+                _filtered = [ci for ci in _filtered if ci.get("invoice_date", "")[:10] <= _f_to.isoformat()]
             if _f_sort == "Review first":
                 _filtered = sorted(_filtered, key=lambda ci: 0 if ci["id"] in _review_ids else 1)
             elif _f_sort == "Invoice # (oldest first)":
