@@ -523,18 +523,16 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
 
         else:
             # ── Filter row ─────────────────────────────────────────────────
-            _client_names = sorted(
+            _client_opts = sorted(
                 {ci.get("client_name", "") for ci in all_pipeline} - {""}
             )
             _fc1, _fc2, _fc3, _fc4 = st.columns([1.4, 1.2, 1.2, 2.2])
-            _f_clients = _fc1.multiselect(
-                "Client", _client_names, placeholder="All clients", key="qb_f_clients"
-            )
-            _f_from   = _fc2.date_input("From", value=None, key="qb_f_from")
-            _f_to     = _fc3.date_input("To",   value=None, key="qb_f_to")
-            _f_sort   = _fc4.selectbox(
+            _f_clients = _fc1.multiselect("Client", _client_opts, key="qb_f_client", placeholder="All clients")
+            _f_from    = _fc2.date_input("From", value=None, key="qb_f_from")
+            _f_to      = _fc3.date_input("To",   value=None, key="qb_f_to")
+            _f_sort    = _fc4.selectbox(
                 "Sort",
-                ["Date (newest first)", "Review first", "Invoice # (oldest first)"],
+                ["Date (newest first)", "Invoice # (oldest first)", "Review first"],
                 key="qb_f_sort",
             )
 
@@ -545,7 +543,15 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                 _filtered = [ci for ci in _filtered if ci.get("invoice_date", "") >= str(_f_from)]
             if _f_to:
                 _filtered = [ci for ci in _filtered if ci.get("invoice_date", "") <= str(_f_to)]
-            if _f_sort == "Review first":
+            if _f_sort == "Invoice # (oldest first)":
+                def _inv_num_key(ci):
+                    val = ci.get("quickbooks_invoice_number", "")
+                    try:
+                        return int(val)
+                    except (ValueError, TypeError):
+                        return val
+                _filtered = sorted(_filtered, key=_inv_num_key)
+            elif _f_sort == "Review first":
                 _filtered = sorted(_filtered, key=lambda ci: 0 if ci["id"] in _review_ids else 1)
             elif _f_sort == "Invoice # (oldest first)":
                 _filtered = sorted(
