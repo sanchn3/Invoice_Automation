@@ -189,10 +189,10 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
 
     # Build a signed return token so the OAuth callback can restore the session
     # even if the server restarted between login and callback.
+    import os as _os
+    from streamlit_app import auth as _auth
     _qbo_return_state = st.query_params.get("s", "")
     try:
-        import os as _os
-        from streamlit_app import auth as _auth
         from itsdangerous import URLSafeTimedSerializer as _USTS
         _secret = _os.environ.get("SECRET_KEY", "")
         if _secret and _auth.current_role():
@@ -203,23 +203,30 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
     except Exception:
         pass  # fall back to raw session UUID
 
+    _can_manage_qbo = _auth.current_role() in ("admin", "accounting")
+
     if _qbo_auth_error:
         st.warning(f"⚠ QuickBooks connection lost: {_qbo_auth_error}")
-        if _qbo_auth:
+        if _qbo_auth and _can_manage_qbo:
             st.link_button(
                 "Reconnect to QuickBooks",
                 _qbo_auth.get_authorization_url(extra_state=_qbo_return_state),
                 type="primary",
             )
+        elif not _can_manage_qbo:
+            st.info("Contact your administrator to reconnect QuickBooks.")
     elif _qbo_auth and not _qbo_client:
         # Connected never or credentials missing — show connect button
         if QBO_CLIENT_ID:
-            st.info("QuickBooks is not connected.")
-            st.link_button(
-                "Connect to QuickBooks",
-                _qbo_auth.get_authorization_url(extra_state=_qbo_return_state),
-                type="primary",
-            )
+            if _can_manage_qbo:
+                st.info("QuickBooks is not connected.")
+                st.link_button(
+                    "Connect to QuickBooks",
+                    _qbo_auth.get_authorization_url(extra_state=_qbo_return_state),
+                    type="primary",
+                )
+            else:
+                st.info("QuickBooks is not connected. Contact your administrator.")
     elif _qbo_client:
         st.success("✅ Connected to QuickBooks Online")
 
