@@ -1253,23 +1253,92 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
         if not processed:
             st.info("No processed invoices yet.")
         else:
-            st.caption(f"{len(processed)} invoice(s)")
+            def _proc_due_str(ci):
+                due = ci.get("due_date", "").strip()
+                if not due:
+                    try:
+                        due = (
+                            datetime.fromisoformat(ci.get("invoice_date", ""))
+                            + timedelta(days=int(ci.get("net_days", 30)))
+                        ).date().isoformat()
+                    except Exception:
+                        due = ""
+                return due
 
-            # Header
+            # ── Header + inline column filters (Excel-style) ─────────────────
             h1, h2, h3, h4, h5, h6, h7, h8 = st.columns(
                 [1.2, 1.8, 1, 1, 1.2, 1.2, 0.8, 0.9]
             )
             h1.markdown("**Invoice #**")
+            _flt_inv = h1.text_input(
+                "Invoice #", placeholder="Search…",
+                label_visibility="collapsed", key="proc_flt_inv",
+            )
             h2.markdown("**Client**")
-            h3.markdown("**Date**")
-            h4.markdown("**Due Date**")
+            _client_opts = ["All"] + sorted({
+                ci.get("client_name", "") for ci in processed if ci.get("client_name")
+            })
+            _flt_client_sel = h2.selectbox(
+                "Client", _client_opts,
+                label_visibility="collapsed", key="proc_flt_client",
+            )
+            h3.markdown("**Date ≥**")
+            _flt_date_from = h3.date_input(
+                "Date from", value=None,
+                label_visibility="collapsed", key="proc_flt_date_from",
+            )
+            h4.markdown("**Due Date ≥**")
+            _flt_due_from = h4.date_input(
+                "Due from", value=None,
+                label_visibility="collapsed", key="proc_flt_due_from",
+            )
             h5.markdown("**Reviewed**")
+            _flt_reviewed = h5.selectbox(
+                "Reviewed", ["All", "✅", "❌"],
+                label_visibility="collapsed", key="proc_flt_reviewed",
+            )
             h6.markdown("**QB Export**")
+            _flt_exported = h6.selectbox(
+                "QB Export", ["All", "✅", "❌"],
+                label_visibility="collapsed", key="proc_flt_exported",
+            )
             h7.markdown("**Emailed**")
+            _flt_emailed = h7.selectbox(
+                "Emailed", ["All", "✅", "❌"],
+                label_visibility="collapsed", key="proc_flt_emailed",
+            )
             h8.markdown("**Paid**")
             st.divider()
 
-            for ci in processed:
+            # Apply filters
+            _filtered = processed
+            if _flt_inv:
+                _q = _flt_inv.lower()
+                _filtered = [ci for ci in _filtered if _q in str(ci.get("quickbooks_invoice_number", "")).lower()]
+            if _flt_client_sel != "All":
+                _filtered = [ci for ci in _filtered if ci.get("client_name") == _flt_client_sel]
+            if _flt_date_from:
+                _filtered = [ci for ci in _filtered if ci.get("invoice_date", "") >= _flt_date_from.isoformat()]
+            if _flt_due_from:
+                _filtered = [ci for ci in _filtered if _proc_due_str(ci) >= _flt_due_from.isoformat()]
+            if _flt_reviewed != "All":
+                _want_rev = _flt_reviewed == "✅"
+                _filtered = [ci for ci in _filtered if bool(
+                    ci.get("ready_for_export") or ci.get("ready_to_email")
+                    or ci.get("quickbooks_exported") or ci.get("emailed")
+                ) == _want_rev]
+            if _flt_exported != "All":
+                _want_exp = _flt_exported == "✅"
+                _filtered = [ci for ci in _filtered if bool(ci.get("quickbooks_exported")) == _want_exp]
+            if _flt_emailed != "All":
+                _want_eml = _flt_emailed == "✅"
+                _filtered = [ci for ci in _filtered if bool(ci.get("emailed")) == _want_eml]
+
+            st.caption(f"{len(_filtered)} of {len(processed)} invoice(s)")
+            if not _filtered:
+                st.info("No invoices match the current filters.")
+
+            for ci in _filtered:
                 cid = ci["id"]
                 qb  = ci.get("quickbooks_invoice_number", "—")
 
