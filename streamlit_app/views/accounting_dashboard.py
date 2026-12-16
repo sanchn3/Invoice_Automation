@@ -1462,7 +1462,10 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                         else:
                             _pf3.caption("No payment methods")
                         _pay_ref = _pf4.text_input(
-                            "Check # / Reference", key=f"pay_ref_{cid}"
+                            "Check # / Reference",
+                            key=f"pay_ref_{cid}",
+                            max_chars=21,
+                            help="QBO limit: 21 characters",
                         )
 
                         _pb1, _pb2 = st.columns(2)
@@ -1525,7 +1528,20 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                                 except QBOAuthError as _e:
                                     st.error(f"QuickBooks auth error: {_e}")
                                 except Exception as _e:
-                                    st.error(f"Payment failed: {_e}")
+                                    _emsg = str(_e)
+                                    if hasattr(_e, "response"):
+                                        try:
+                                            _fault = _e.response.json()
+                                            _detail = (
+                                                _fault.get("Fault", {})
+                                                .get("Error", [{}])[0]
+                                                .get("Detail", "")
+                                            )
+                                            if _detail:
+                                                _emsg = f"{_emsg}\n\nQBO detail: {_detail}"
+                                        except Exception:
+                                            pass
+                                    st.error(f"Payment failed: {_emsg}")
 
                         if _pb2.button("✗ Cancel", key=f"pay_cancel_{cid}", width="stretch"):
                             st.session_state.pop(_pay_form_key, None)
