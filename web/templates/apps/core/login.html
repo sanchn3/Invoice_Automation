@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+
+{% block title %}Sign In — Invoice Automation{% endblock %}
+
+{% block content %}
+<div class="flex justify-center items-center" style="min-height: 80vh;">
+  <div class="card w-full max-w-sm bg-base-200 shadow-xl">
+    <div class="card-body">
+      <h2 class="card-title text-2xl mb-2">Sign In</h2>
+
+      {% if error %}
+        <div class="alert alert-error mb-4">
+          <svg xmlns="http://www.w3.org/2000/svg" class="stroke-current shrink-0 h-6 w-6" fill="none" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+              d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
+          </svg>
+          <span>{{ error }}</span>
+        </div>
+      {% endif %}
+
+      <form method="post" action="{% url 'login' %}{% if request.GET.next %}?next={{ request.GET.next }}{% endif %}">
+        {% csrf_token %}
+
+        <div class="form-control mb-3">
+          <label class="label" for="id_username">
+            <span class="label-text">Username</span>
+          </label>
+          <input
+            type="text"
+            id="id_username"
+            name="username"
+            class="input input-bordered w-full"
+            required
+            autofocus
+            autocomplete="username"
+          >
+        </div>
+
+        <div class="form-control mb-6">
+          <label class="label" for="id_password">
+            <span class="label-text">Password</span>
+          </label>
+          <input
+            type="password"
+            id="id_password"
+            name="password"
+            class="input input-bordered w-full"
+            required
+            autocomplete="current-password"
+          >
+        </div>
+
+        <div class="form-control">
+          <button type="submit" class="btn btn-primary w-full">Sign In</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endblock %}
