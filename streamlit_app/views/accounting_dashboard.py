@@ -1532,15 +1532,23 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                                     if hasattr(_e, "response"):
                                         try:
                                             _fault = _e.response.json()
-                                            _detail = (
+                                            _errors = (
                                                 _fault.get("Fault", {})
-                                                .get("Error", [{}])[0]
-                                                .get("Detail", "")
+                                                .get("Error", [])
                                             )
-                                            if _detail:
-                                                _emsg = f"{_emsg}\n\nQBO detail: {_detail}"
+                                            if _errors:
+                                                _parts = []
+                                                for _err in _errors:
+                                                    _parts.append(
+                                                        _err.get("Detail")
+                                                        or _err.get("Message")
+                                                        or str(_err)
+                                                    )
+                                                _emsg = f"{_emsg}\n\nQBO: {' | '.join(_parts)}"
+                                            else:
+                                                _emsg = f"{_emsg}\n\nQBO response: {_fault}"
                                         except Exception:
-                                            pass
+                                            _emsg = f"{_emsg}\n\nQBO raw: {getattr(_e, 'response', {})}"
                                     st.error(f"Payment failed: {_emsg}")
 
                         if _pb2.button("✗ Cancel", key=f"pay_cancel_{cid}", width="stretch"):
