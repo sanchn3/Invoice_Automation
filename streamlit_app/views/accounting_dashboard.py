@@ -1476,6 +1476,7 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                             width="stretch",
                         ):
                             _qb_cust_id = dm.get_qb_customer_id(ci.get("client_name", ""))
+                            _qb_lookup_err = None
                             if not _qb_cust_id and ci.get("qbo_invoice_id"):
                                 # Cache miss — look up CustomerRef directly from the QBO invoice
                                 try:
@@ -1484,12 +1485,15 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                                     _qb_cust_id = _qbo_inv_data.get("CustomerRef", {}).get("value")
                                     if _qb_cust_id:
                                         dm.set_qb_customer_id(ci.get("client_name", ""), _qb_cust_id)
-                                except Exception:
-                                    pass
+                                    else:
+                                        _qb_lookup_err = "QBO invoice has no CustomerRef."
+                                except Exception as _le:
+                                    _qb_lookup_err = str(_le)
                             if not _qb_cust_id:
                                 st.error(
-                                    "No QuickBooks customer ID on file. "
-                                    "Export this invoice via the QB API path first."
+                                    "No QuickBooks customer ID on file."
+                                    + (f" (lookup error: {_qb_lookup_err})" if _qb_lookup_err else
+                                       " Export this invoice via the QB API path first.")
                                 )
                             else:
                                 try:
