@@ -3,7 +3,7 @@
 **Branch:** `django-migration`
 **Django project root:** `web/`
 **Live Streamlit app:** untouched on `main` throughout all phases
-**Last updated:** 2026-12-16 (rev 3 — roles finalised, AI/operator removed)
+**Last updated:** 2026-12-16 (rev 4 — dev DB confirmed, QB token storage, JSONB schema, kiosk safety, password strategy)
 
 ---
 
@@ -158,6 +158,21 @@ web/
 
 ## 3. Decisions & Conventions
 
+### Dev Database
+
+The development and test database is Supabase project **"Inco Dev"**
+(ref `lnlwtuelhggnurskkhdj`). This is the only database used during all
+phases before the final switchover. Never connect to the production project
+during migration.
+
+Django connects to Inco Dev via `DATABASE_URL` (direct psycopg2 connection)
+only. The Supabase anon key has no access to Inco Dev. Do not use the anon
+key or the Supabase REST API from Django views. `DataManager` continues to
+use the service-role REST API for its own write path (business-logic sync),
+but all Django ORM queries go through `DATABASE_URL`.
+
+---
+
 ### Safety Rules
 
 1. **Test database only.** Develop and test exclusively against a separate
@@ -226,10 +241,34 @@ web/
 
 ### Database & LegacyRouter
 
-- Existing tables (`client_invoices`, `provider_invoices`, `email_intake_log`,
-  `export_batches`, `bol_records`, `qbo_tokens`, `staff_users`) → unmanaged
-  Django models with `managed = False` and `db_table = '"public"."<table>"'`.
-  Django reads and writes these; it never creates, alters, or drops them.
+**Actual table schemas (confirmed from code and dev DB):**
+
+| Supabase table | Schema | Structure | Note |
+|---|---|---|---|
+| `pipeline_client_invoices` | `public` | `(local_id TEXT PK, data JSONB, updated_at TIMESTAMPTZ)` | JSONB key-value store; one special row `local_id = '__clients__'` holds a client-data backup blob — **exclude from every invoice query** |
+| `pipeline_provider_invoices` | `public` | `(local_id TEXT PK, data JSONB, updated_at TIMESTAMPTZ)` | Same JSONB pattern |
+| `bol_records` | `public` | Relational or JSONB (confirm on dev DB) | Kiosk writes `status`, `checkin_at`, `checkin_notified` here |
+| `staff_users` | `website` | `(username, password_hash, salt, role)` | Read-only from Django; not used for auth |
+| `client_registry` | `public` | Relational (confirm on dev DB) | Client metadata |
+
+The `pipeline_*` tables use a JSONB envelope pattern. Each invoice's fields
+(`client_name`, `status`, `total`, etc.) live inside the `data` JSONB column,
+not as dedicated columns. Django ORM accesses these with JSONB lookups
+(`data__status='draft'`). See Section 7 for model details.
+
+**The `__clients__` row:** `pipeline_client_invoices` has a row with
+`local_id = '__clients__'` that stores a full JSON snapshot of all client
+configuration data (rates, addresses, emails, etc.). It is not an invoice.
+Every Django ORM query and every DataManager `get_client_invoices()` call
+already filters it out. Django models must enforce this via a custom default
+manager (see Section 7).
+
+**QB tokens:** There is no Supabase table for QB tokens. The Streamlit app
+stores them only in `data/qbo_tokens.json` (ephemeral on Render, lost on
+each redeploy). Django will persist tokens in a new managed table
+`staff.qbo_token` (created by Django migration, lives in the `staff` schema,
+does not conflict with any existing table). See Phase 8.
+
 - `DataManager` is instantiated once per Django process (module-level
   singleton behind a lock). Must be initialised in Supabase-only mode:
   `USE_SUPABASE=true` env var on Render so it never writes local JSON.
@@ -242,10 +281,18 @@ web/
 - Django's built-in `django.contrib.auth` for sessions, groups, passwords.
 - **Four groups:** `Admin`, `Accounting`, `Lead`, `Viewer`.
   Created by a data migration in Phase 1.
-- The existing `staff_users` Supabase table is **not used by Django**.
-  Users are seeded into `auth_user` during Phase 1 by management command
-  `create_django_users`. The command **skips any user with
-  `role = 'operator'`** in `staff_users`.
+- **Source table:** `website.staff_users` (schema `website`, not `public`).
+  Columns: `username`, `password_hash` (salted SHA-256), `salt`, `role`.
+  Accessed by the Streamlit app via Supabase REST API (`/rest/v1/staff_users`
+  with the `website` schema exposed). Django reads this table once during
+  seeding, then ignores it.
+- **Password strategy:** Django uses PBKDF2 by default; it cannot reuse the
+  SHA-256 hashes from `website.staff_users`. The `create_django_users`
+  management command copies `username` and `role` only, then calls
+  `user.set_unusable_password()`. Before go-live, Lead uses the account
+  management page (`/accounts/`) to set a real password for each user.
+  Add "Lead sets passwords for all accounts via `/accounts/`" to the Phase 17
+  switchover checklist. The command **skips any user with `role = 'operator'`**.
 - Login: username and password only (no email field).
 - Role enforcement: `RoleRequiredMixin`, `@role_required` decorator,
   `{% if_role %}` template tag.
@@ -392,7 +439,7 @@ The `streamlit_app/` files are **never imported by Django**.
 | `data/client_invoice_counters.json` | Sequential invoice counters | Local + Supabase | Critical: must not reset; Supabase-backed |
 | `data/bol_records.json` | BOL records | Local + Supabase | Same |
 | `data/export_batches.json` | QB export batch history | Local + Supabase | Same |
-| `data/qbo_tokens.json` | QB OAuth tokens | Local + Supabase | Same; `USE_SUPABASE=true` required |
+| `data/qbo_tokens.json` | QB OAuth tokens | **Local only** (no Supabase table) | Tokens lost on every Render redeploy in Streamlit. Django stores tokens in new managed table `staff.qbo_token` instead; this file is not read by Django |
 | `data/client_qb_ids.json` | Client name → QB customer ID | Local + Supabase | Same |
 | `data/qbo_cache.json` | QB API response cache | Local only | Ephemeral; acceptable to lose |
 | `data/operator_submissions.json` | Operator form submissions | Local only | **Deferred — preserve existing file; do not write to it from Django** |
@@ -402,6 +449,13 @@ The `streamlit_app/` files are **never imported by Django**.
 | `photos/stamp_without_date.png` | Received stamp template | Local asset file | **Required by `stamp_pdf.py`** — same requirement |
 | `photos/<lot>_<ts>/` | Operator-submitted photos | Local only | **Deferred — preserve existing files; do not write to this path from Django** |
 | `exports/QB_export_*.csv` | QB CSV export files | Stored in `export_batches.content` field | Return directly as `HttpResponse`; do not write to disk |
+
+> **Kiosk note:** The kiosk writes `status = 'checked_in'`, `checkin_at`,
+> and `checkin_notified` directly to rows in `public.bol_records`. It does
+> not read or write any other table. Django's BOL dashboard (Phase 11) reads
+> the same `bol_records` rows and must not alter the kiosk's columns or
+> workflow. No kiosk table, function, or log is modified during this
+> migration.
 
 > **Note on `photos/`:** This directory contains both business-logic assets
 > (`logo_smaller_2.jpg`, `stamp_without_date.png`) and operator-submitted
@@ -455,42 +509,115 @@ The `streamlit_app/` files are **never imported by Django**.
 
 ## 7. Unmanaged Model Cheat-Sheet
 
+The pipeline tables use a **JSONB envelope pattern**: every record is stored
+as `{local_id, data, updated_at}` where `data` is the full invoice/record
+dict. Invoice fields are accessed via JSONB lookups on the `data` column.
+
 ```python
-# Pattern for all legacy tables. Never set managed=True.
-class ClientInvoice(models.Model):
-    id                        = models.UUIDField(primary_key=True)
-    created_at                = models.DateTimeField()
-    updated_at                = models.DateTimeField()
-    client_name               = models.TextField()
-    service_number            = models.TextField(blank=True)
-    invoice_date              = models.DateField(null=True)
-    due_date                  = models.DateField(null=True)
-    po_number                 = models.TextField(blank=True)
-    quickbooks_invoice_number = models.TextField(blank=True)
-    status                    = models.TextField()
-    line_items                = models.JSONField(default=list)
-    subtotal                  = models.DecimalField(max_digits=12, decimal_places=2, null=True)
-    total                     = models.DecimalField(max_digits=12, decimal_places=2, null=True)
-    quickbooks_exported       = models.BooleanField(default=False)
-    qbo_invoice_id            = models.TextField(blank=True)
-    qbo_balance               = models.DecimalField(max_digits=12, decimal_places=2, null=True)
-    paid                      = models.BooleanField(default=False)
-    paid_partial_amount       = models.DecimalField(max_digits=12, decimal_places=2, null=True)
-    emailed                   = models.BooleanField(default=False)
-    ready_to_email            = models.BooleanField(default=False)
-    received_date             = models.DateField(null=True)
-    net_days                  = models.IntegerField(null=True)
-    provider_invoice_id       = models.UUIDField(null=True)
+# apps/invoices/models.py
+
+class _ExcludeClientBackupManager(models.Manager):
+    """Default manager that always hides the __clients__ backup row."""
+    def get_queryset(self):
+        return super().get_queryset().exclude(local_id='__clients__')
+
+
+class ClientInvoicePipeline(models.Model):
+    """
+    Maps public.pipeline_client_invoices.
+    Actual invoice fields live inside the JSONB `data` column.
+    Use data__<field> lookups for filtering, e.g.:
+        ClientInvoicePipeline.objects.filter(data__status='draft')
+        ClientInvoicePipeline.objects.filter(data__client_name='ACME')
+    The default manager excludes local_id='__clients__' automatically.
+    """
+    local_id   = models.TextField(primary_key=True)
+    data       = models.JSONField()
+    updated_at = models.DateTimeField()
+
+    # Convenience read-only properties for use in templates and views
+    @property
+    def status(self):        return self.data.get('status')
+    @property
+    def client_name(self):   return self.data.get('client_name')
+    @property
+    def total(self):         return self.data.get('total')
+    @property
+    def invoice_date(self):  return self.data.get('invoice_date')
+    @property
+    def quickbooks_invoice_number(self): return self.data.get('quickbooks_invoice_number')
+    @property
+    def quickbooks_exported(self): return self.data.get('quickbooks_exported', False)
+    @property
+    def paid(self):          return self.data.get('paid', False)
+
+    objects = _ExcludeClientBackupManager()
+    all_rows = models.Manager()  # escape hatch when __clients__ row is needed
 
     class Meta:
         managed   = False
-        db_table  = '"public"."client_invoices"'
+        db_table  = '"public"."pipeline_client_invoices"'
+        app_label = "legacy"
+
+
+class ProviderInvoicePipeline(models.Model):
+    """Maps public.pipeline_provider_invoices. Same JSONB envelope."""
+    local_id   = models.TextField(primary_key=True)
+    data       = models.JSONField()
+    updated_at = models.DateTimeField()
+
+    class Meta:
+        managed   = False
+        db_table  = '"public"."pipeline_provider_invoices"'
+        app_label = "legacy"
+
+
+class BolRecord(models.Model):
+    """
+    Maps public.bol_records. Confirm exact column structure on dev DB.
+    The kiosk writes checkin_at / checkin_notified / status here directly.
+    Django reads these; it must not alter kiosk-managed columns.
+    """
+    # TODO: confirm column structure against dev DB in Phase 11
+    local_id   = models.TextField(primary_key=True)
+    data       = models.JSONField()
+    updated_at = models.DateTimeField()
+
+    class Meta:
+        managed   = False
+        db_table  = '"public"."bol_records"'
         app_label = "legacy"
 ```
 
-Add similar models for `ProviderInvoice`, `EmailIntakeLog`, `ExportBatch`,
-`BolRecord`, `QboToken`. Unmanaged models are for ORM convenience;
-`DataManager` remains the authoritative write path.
+```python
+# apps/qbo/models.py  — NEW managed table in staff schema
+
+class QboToken(models.Model):
+    """
+    Persists QB OAuth tokens across Render redeploys.
+    New Django-managed table; lives in the staff schema (not public).
+    One row per realm_id; there is typically only one active connection.
+    """
+    realm_id      = models.TextField(unique=True)
+    access_token  = models.TextField()
+    refresh_token = models.TextField()
+    expires_at    = models.FloatField(help_text="Unix timestamp of access_token expiry")
+    updated_at    = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed  = True          # Django creates and owns this table
+        db_table = 'qbo_token'   # created in staff schema via search_path
+        app_label = "qbo"
+```
+
+> **Why QboToken is managed:** No existing Supabase table stores QB tokens.
+> The Streamlit app loses tokens on every Render redeploy. Django solves this
+> permanently with `staff.qbo_token`. This is a new table with no conflict.
+
+> **DataManager remains the authoritative write path** for all existing
+> pipeline tables. The Django ORM models above are for reads and filtered
+> queries inside views. For writes, call `dm.update_client_invoice()` etc.
+> as today.
 
 ---
 
@@ -526,9 +653,12 @@ working for all four roles; base template rendered; safety rails in place.
       open Supabase Studio and verify `public.client_invoices` is untouched
 - [ ] Data migration: create four Groups (`Admin`, `Accounting`, `Lead`,
       `Viewer`)
-- [ ] Management command `create_django_users`: reads user list; creates
-      `auth_user` rows with group assignments; **skips any user whose
-      `staff_users.role = 'operator'`**; idempotent
+- [ ] Management command `create_django_users`: connects to the DB via
+      `DATABASE_URL`; reads `website.staff_users` (username, role only —
+      ignores password_hash/salt); creates `auth_user` rows with group
+      assignments; calls `user.set_unusable_password()` (SHA-256 hashes
+      cannot be reused by Django's PBKDF2 hasher); skips
+      `role = 'operator'`; idempotent
 - [ ] `apps/core`: login form (username + password, no email field), login
       view, logout view, home redirect (role-based)
 - [ ] `apps/core/middleware.py`: unauthenticated → `/login/`; active but
@@ -793,18 +923,27 @@ updated rates; tests pass.
 sandbox, fully isolated from the live Streamlit QB integration.
 
 **Checklist**
+- [ ] Run `python manage.py migrate qbo` first to create `staff.qbo_token`
+      table (new managed table; no existing Supabase table to conflict with)
+- [ ] Implement a `DjangoQboTokenStore` adapter that satisfies the same
+      `get_qbo_tokens()` / `set_qbo_tokens()` contract as `DataManager` but
+      reads/writes `staff.qbo_token` via Django ORM. Pass this adapter to
+      `QBOAuth` instead of the `DataManager` instance so tokens survive
+      Render redeploys.
 - [ ] `qbo/views.py`:
   - `connect` (GET): `QBOAuth.get_authorization_url()`; redirect to Intuit
   - `callback` (GET `?code=...&realmId=...`):
-    `QBOAuth.exchange_code()`; store tokens via `dm.set_qbo_tokens()`;
+    `QBOAuth.exchange_code()`; store tokens via `DjangoQboTokenStore`;
     redirect → `/qbo/connect/` with success toast
-  - `disconnect` (POST): `QBOAuth.disconnect()`; redirect back
+  - `disconnect` (POST): `QBOAuth.disconnect()`; clear `staff.qbo_token`
+    row; redirect back
   - `status` (HTMX partial GET): connected/disconnected DaisyUI badge
 - [ ] Env vars: `QBO_CLIENT_ID`, `QBO_CLIENT_SECRET`, `QBO_REDIRECT_URI`
       (sandbox values), `QBO_ENVIRONMENT=sandbox`
 - [ ] `QBO_REDIRECT_URI` for Django service registered in Intuit Developer
       portal as a **separate** sandbox app (not the app used by Streamlit)
-- [ ] Tokens stored only in test DB
+- [ ] Tokens stored only in `staff.qbo_token` on the test DB (not in
+      `data/qbo_tokens.json`; not in any `public.*` table)
 - [ ] Role guard: `Admin` only for connect/disconnect; status badge to
       `Admin` + `Accounting`
 
@@ -919,6 +1058,15 @@ correctly; `ALERT_EMAILS_ENABLED=false` confirmed; tests pass.
 - [ ] DaisyUI toast on new check-in (replaces `plyer` Windows toast)
 - [ ] Auto-transition checked_in → bol_inspection after 30 s: flag checked
       on each inbox refresh
+- [ ] **Kiosk safety:** Django must only read `checkin_at`,
+      `checkin_notified`, and `status` from BOL records; it must never
+      overwrite those fields with stale values when saving other BOL
+      edits. Use targeted field updates (`dm.update_bol_record(id, {"status": ...})`)
+      not full-record overwrites.
+- [ ] **Kiosk smoke test:** while Django BOL dashboard is open, simulate a
+      kiosk check-in (write a `checked_in` status directly to a test
+      `bol_records` row via Supabase Studio); verify the Django inbox
+      refreshes and shows the updated status within 15 s.
 - [ ] Role guard: `Admin` + `Lead`
 
 **Tests (`web/tests/test_bol.py`)**
@@ -1155,9 +1303,13 @@ mutations; Render service stable for 48 h.
       simultaneously; whichever service refreshes the token last wins and
       the other's token becomes invalid, causing silent QB failures.
 - [ ] Run `create_django_users` against the **production** DB; skip
-      `operator` users
+      `operator` users (reads `website.staff_users`; sets unusable passwords)
+- [ ] **Lead sets all account passwords** via `/accounts/` before any user
+      tries to log in. All seeded accounts have unusable passwords until
+      this step is complete.
 - [ ] Run `python manage.py migrate` against the production DB (creates
-      `staff.*` tables only; `public.*` untouched — confirm in logs)
+      `staff.*` tables only, including `staff.qbo_token`;
+      `public.*` untouched — confirm in logs)
 - [ ] **QuickBooks production redirect URI:**
   1. Log into Intuit Developer portal.
   2. In the production QB app, add the Django service URL as an allowed
@@ -1174,6 +1326,9 @@ mutations; Render service stable for 48 h.
       (or swap custom domain)
 - [ ] Verify production: login (all roles), pipeline board, charge
       recalculation, QB connect, export CSV, BOL refresh
+- [ ] **Kiosk still works:** simulate a check-in after Django is live;
+      verify BOL dashboard picks it up within 15 s and that the kiosk's
+      `checkin_at` / `checkin_notified` fields were not overwritten
 - [ ] Set `ALERT_EMAILS_ENABLED=true` on the production Django service
 - [ ] **Final cleanup checklist:**
   - [ ] Remove `ANTHROPIC_API_KEY` env var from the production Render
@@ -1245,16 +1400,23 @@ Streamlit file audit, local file I/O inventory, features inventory, 18-phase
 plan.
 
 **2026-12-16 — Rev 3:** Roles finalised to `admin`, `accounting`, `lead`,
-`viewer`. `operator` role dropped from Django (Streamlit-only). Worker Form
-and Operation Photos Gallery moved to Deferred section. AI/Anthropic
-extraction removed entirely (no phase, no future item). `ANTHROPIC_API_KEY`
-and `anthropic` package added to Phase 17 final cleanup checklist.
-Phases renumbered to 17. `photos/` directory note added: contains both
-business-logic assets (logo, stamp template) and deferred operator photos.
+`viewer`. `operator` dropped. Worker Form and Operation Photos deferred.
+AI/Anthropic removed entirely. Phases renumbered to 17.
+
+**2026-12-16 — Rev 4:** Dev database confirmed: Inco Dev,
+ref `lnlwtuelhggnurskkhdj`. Django uses `DATABASE_URL` only (no anon key).
+`pipeline_client_invoices` confirmed as JSONB `(local_id, data, updated_at)`;
+`__clients__` row identified and excluded from invoice queries via custom
+manager. QB tokens have no Supabase table; Django creates `staff.qbo_token`
+(new managed table). `staff_users` is in `website` schema, not `public`;
+SHA-256 hashes cannot be reused; Django seeds with unusable passwords and
+Lead sets them before go-live. Kiosk writes to `bol_records`; kiosk safety
+checklist items added to Phase 11 and Phase 17.
 
 No code has been written. All phases are `[ ] pending`.
 
-**Next session:** Answer Open Questions, then begin Phase 1.
+**Next session:** Open Questions 1 and 2 remain (Export Tab decision;
+cold-storage sync retirement). After those are answered, begin Phase 1.
 
 **Known risks:**
 - `data_manager.py` local JSON fallback: `USE_SUPABASE=true` required on
@@ -1285,7 +1447,4 @@ No code has been written. All phases are `[ ] pending`.
    Django writes directly to Supabase, is this table still needed, or can
    the sync be retired?
 
-3. **Test Supabase project:** Has a separate test Supabase project (same
-   schema as production) already been created? If not, Phase 1 cannot start
-   until one exists. Confirm the test project URL/ref before the first
-   coding session.
+~~3. Test Supabase project~~ — **Answered:** Inco Dev, ref `lnlwtuelhggnurskkhdj`.
