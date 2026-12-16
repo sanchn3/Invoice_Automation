@@ -3,7 +3,7 @@
 **Branch:** `django-migration`
 **Django project root:** `web/`
 **Live Streamlit app:** untouched on `main` throughout all phases
-**Last updated:** 2026-12-16 (rev 4 — dev DB confirmed, QB token storage, JSONB schema, kiosk safety, password strategy)
+**Last updated:** 2026-12-16 (rev 5 — export review removed, cold_storage analysis, status values, .env isolation, logging, kiosk tables, staff schema)
 
 ---
 
@@ -170,6 +170,141 @@ only. The Supabase anon key has no access to Inco Dev. Do not use the anon
 key or the Supabase REST API from Django views. `DataManager` continues to
 use the service-role REST API for its own write path (business-logic sync),
 but all Django ORM queries go through `DATABASE_URL`.
+
+**Startup guard** — `config/settings/base.py` raises `ImproperlyConfigured`
+at startup if any of the following checks fail:
+
+| Check | Rule |
+|---|---|
+| `DATABASE_URL` set and contains project ref | `lnlwtuelhggnurskkhdj` appears in the URL |
+| `SUPABASE_URL` set and contains project ref | `lnlwtuelhggnurskkhdj` appears in the URL |
+| `SUPABASE_SERVICE_ROLE_KEY` set and non-empty | Required by `DataManager` for its write path |
+
+This prevents any accidental connection to the production Supabase project
+during development or test deployments.
+
+---
+
+### `web/.env` Isolation
+
+Django loads **only** `web/.env`. It never reads the root `.env`.
+
+**Why this matters:** `data_manager.py` imports from `config.py` at module
+level, and `config.py` calls `load_dotenv()` at import time. This means
+importing `DataManager` inside Django would silently load the root `.env`
+(containing production credentials) unless Django loads `web/.env` first.
+
+**Fix:** `config/settings/base.py` calls
+`load_dotenv(Path(__file__).parents[2] / ".env", override=True)` as the
+first statement — before any import that chains to `config.py`. Because
+Python's `load_dotenv(override=True)` sets vars in `os.environ` before
+`config.py` runs its own `load_dotenv()` (which does NOT override), the
+`web/.env` values always win.
+
+`web/.env` is git-ignored. It must contain at minimum:
+
+```
+DATABASE_URL=postgresql://...lnlwtuelhggnurskkhdj...
+SUPABASE_URL=https://lnlwtuelhggnurskkhdj.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=<service role key for Inco Dev>
+DJANGO_SECRET_KEY=<random 50-char string>
+QBO_CLIENT_ID=<sandbox>
+QBO_CLIENT_SECRET=<sandbox>
+QBO_REDIRECT_URI=http://localhost:8000/qbo/callback/
+QBO_ENVIRONMENT=sandbox
+MS_CLIENT_ID=<for AlertManager>
+MS_CLIENT_SECRET=<for AlertManager>
+MS_TENANT_ID=<for AlertManager>
+ADMIN_EMAIL=<admin email>
+WORKER_EMAIL=<worker email>
+ALERT_EMAILS_ENABLED=false
+USE_SUPABASE=true
+```
+
+Variables NOT in `web/.env` (Streamlit-only; Django never needs them):
+`ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `SECRET_KEY` (Streamlit token signing),
+`LOGIN_URL`.
+
+---
+
+### Staff Schema Must Never Be Exposed via Supabase API
+
+The `staff` schema (created in Phase 1) holds Django auth tables and
+`staff.qbo_token` (QuickBooks tokens). It must **never** be added to
+Supabase's exposed schema list (Settings → API → Exposed Schemas). Doing
+so would make QB tokens queryable via the REST API.
+
+The `website` schema (which holds `website.staff_users`) is already exposed
+and must remain so for the Streamlit app. Leave it as-is.
+
+The `logs` schema is discussed below.
+
+---
+
+### Logging
+
+**Current situation:** `utils/supabase_log_handler.py` sends ERROR-level logs
+to `logs.invoice_logger` via Supabase PostgREST with a `Content-Profile: logs`
+header. The `logs` schema is not exposed in Inco Dev's API settings, so every
+write returns HTTP 406. The handler has a circuit breaker: it disables itself
+after 3 consecutive failures, so it is benign but completely non-functional.
+
+**Django logging plan:**
+
+1. Django does **not** use `supabase_log_handler.py`. Do not import it.
+2. All Django application logs go to stdout via Python's standard `logging`
+   module. Render captures stdout and makes it searchable in the dashboard.
+3. For structured audit logging (invoice state changes, QB operations),
+   create a new managed table `staff.invoice_audit_log` in Phase 1 and
+   write to it via Django ORM. This keeps sensitive operational logs inside
+   the `staff` schema, inaccessible via Supabase's API.
+4. Do **not** expose the `logs` schema to fix the 406 — it's not needed
+   by Django and adding it widens the API surface.
+
+`staff.invoice_audit_log` columns: `id` (bigserial PK), `created_at`
+(timestamptz), `actor` (username), `action` (text), `entity_type` (text),
+`entity_id` (text), `detail` (jsonb).
+
+---
+
+### Invoice Status Values
+
+Confirmed from code and production data:
+
+| Status | Found in | Meaning |
+|---|---|---|
+| `to_be_received` | Data only (not in code) | Invoice created; awaiting physical arrival |
+| `received` | `status_badge.py` | Physical shipment received |
+| `parsed` | `status_badge.py` | Provider PDF parsed |
+| `pending_review` | `status_badge.py` | Awaiting admin review |
+| `pending_worker` | `status_badge.py` | Waiting on worker form submission |
+| `ready_to_invoice` | Code + `status_badge.py` | Transitional: set by "Return to Admin"; triggers re-review |
+| `invoiced` | Code | Invoice approved; ready to export |
+| `exported_to_qb` | Code | Exported to QuickBooks CSV |
+| `error` | `status_badge.py` | Processing error |
+
+**Confirmed absent as status values:** `draft`, `approved` are never written anywhere in the codebase. `emailed` and `paid` are **boolean fields** on the invoice dict, not status strings. Do not use them as pipeline statuses.
+
+The Phase 5 Approve action sets `status = 'invoiced'`. The Phase 13 Export tab filters on `status == 'invoiced'` (and optionally `ready_for_export == True`). The Phase 3 pipeline board groups invoices by all statuses in the table above.
+
+---
+
+### `cold_storage_invoices` Discrepancy Analysis
+
+**Keep `supabase_sync.py` and `cold_storage_invoices` as-is.** Do not retire or modify them. Never use `cold_storage_invoices` for paid amounts or account balances.
+
+**Why 35 paid invoices show as unpaid in `cold_storage_invoices`:**
+- `paid = True` is set on local records by `qbo_sync.sync_balances()`.
+- If `sync_balances()` ran *after* the last cold_storage sync, the updated `paid` flag was never pushed to `cold_storage_invoices`.
+- Additionally, the "newer-remote" timestamp guard in `supabase_sync._sync_one()` blocks writes if `cold_storage.updated_at > local.updated_at`, preventing subsequent syncs that would carry the `paid=True` update.
+- `patch_invoice_paid()` exists to push payment status explicitly but may not be called consistently after every payment event.
+
+**Why 134 status values differ:**
+- Sync only triggers for invoices that have reached a "processed" stage (needs `ready_for_export`, `ready_to_email`, `quickbooks_exported`, `emailed`, or `paid` flag). Earlier-stage status changes don't re-trigger sync.
+- The "newer-remote" guard blocks re-syncs for already-synced rows, so `pipeline_status` in cold storage is a point-in-time snapshot.
+- `cold_storage_invoices` is intentionally a snapshot, not a live mirror.
+
+**Rule:** `cold_storage_invoices` is a reporting-only snapshot. Never query it for `paid`, `qbo_balance`, or `total` for accounting or financial purposes. Only runs when `RENDER == "true"` (production env); does not run locally.
 
 ---
 
@@ -451,9 +586,11 @@ The `streamlit_app/` files are **never imported by Django**.
 | `exports/QB_export_*.csv` | QB CSV export files | Stored in `export_batches.content` field | Return directly as `HttpResponse`; do not write to disk |
 
 > **Kiosk note:** The kiosk writes `status = 'checked_in'`, `checkin_at`,
-> and `checkin_notified` directly to rows in `public.bol_records`. It does
-> not read or write any other table. Django's BOL dashboard (Phase 11) reads
-> the same `bol_records` rows and must not alter the kiosk's columns or
+> and `checkin_notified` directly to rows in `public.bol_records`. It also
+> writes independently to `public.pickup_registrations` and
+> `public.delivery_registrations`. **None of these three tables are read
+> or written anywhere in this codebase.** Django's BOL dashboard (Phase 11)
+> reads `bol_records` rows only and must not alter the kiosk's columns or
 > workflow. No kiosk table, function, or log is modified during this
 > migration.
 
@@ -498,7 +635,7 @@ The `streamlit_app/` files are **never imported by Django**.
 | **Worker Form** | Implemented | **Deferred** | See Deferred section |
 | **Operation Photos gallery** | Implemented | **Deferred** | Depends on Worker Form data |
 | Email ingestion pipeline | Stubbed | **Not migrating** | Parsing not implemented |
-| `supabase_sync.py` cold-storage | Manual trigger, prod only | **Not migrating** | See Open Questions |
+| `supabase_sync.py` cold-storage | Manual trigger, prod only | **Not migrating** | Kept as reporting snapshot; never use for paid/owed amounts. See cold_storage discrepancy note in Decisions & Conventions. |
 | `APScheduler` daemon | Never ran | **Not migrating** | Render cron replaces |
 | `o365` package | Unused | **Not migrating** | |
 | Anthropic / AI extraction | Key set, code empty | **Removed** | No phase, no future item |
@@ -527,7 +664,7 @@ class ClientInvoicePipeline(models.Model):
     Maps public.pipeline_client_invoices.
     Actual invoice fields live inside the JSONB `data` column.
     Use data__<field> lookups for filtering, e.g.:
-        ClientInvoicePipeline.objects.filter(data__status='draft')
+        ClientInvoicePipeline.objects.filter(data__status='invoiced')
         ClientInvoicePipeline.objects.filter(data__client_name='ACME')
     The default manager excludes local_id='__clients__' automatically.
     """
@@ -653,12 +790,21 @@ working for all four roles; base template rendered; safety rails in place.
       open Supabase Studio and verify `public.client_invoices` is untouched
 - [ ] Data migration: create four Groups (`Admin`, `Accounting`, `Lead`,
       `Viewer`)
+- [ ] `InvoiceAuditLog` model in `core/models.py` (managed=True; `staff`
+      schema via `search_path`; columns: `id` bigserial PK, `created_at`,
+      `actor`, `action`, `entity_type`, `entity_id`, `detail` jsonb);
+      included in first `python manage.py migrate` run
 - [ ] Management command `create_django_users`: connects to the DB via
       `DATABASE_URL`; reads `website.staff_users` (username, role only —
       ignores password_hash/salt); creates `auth_user` rows with group
       assignments; calls `user.set_unusable_password()` (SHA-256 hashes
       cannot be reused by Django's PBKDF2 hasher); skips
       `role = 'operator'`; idempotent
+- [ ] **Inco Dev test accounts:** after running `create_django_users`,
+      set working passwords for the three pre-existing test accounts:
+      `python manage.py changepassword test_admin`,
+      `python manage.py changepassword test_accounting`,
+      `python manage.py changepassword test_lead`
 - [ ] `apps/core`: login form (username + password, no email field), login
       view, logout view, home redirect (role-based)
 - [ ] `apps/core/middleware.py`: unauthenticated → `/login/`; active but
@@ -733,8 +879,10 @@ status-advance actions; stuck-invoice highlighting.
 - [ ] `ClientInvoice` unmanaged model (full field list)
 - [ ] `invoices/views/pipeline.py`: query `get_client_invoices()` via
       `DataManager`; group by status; compute stuck flag (>24 h unchanged)
-- [ ] Template: DaisyUI column layout (draft → approved → exported_to_qb
-      → invoiced → emailed → paid)
+- [ ] Template: DaisyUI column layout matching actual pipeline statuses:
+      `to_be_received` → `received` → `parsed` → `pending_review` →
+      `pending_worker` → `ready_to_invoice` → `invoiced` → `exported_to_qb`
+      (plus `error`); each column is a separate HTMX partial
 - [ ] HTMX partial per column: `GET /invoices/pipeline/column/<status>/`
 - [ ] "Advance status": POST → `dm.update_client_invoice`; HTMX
       out-of-band swap refreshes source + destination columns
@@ -744,8 +892,8 @@ status-advance actions; stuck-invoice highlighting.
 **Tests (`web/tests/test_invoices.py`)**
 - [ ] `test_pipeline_loads_all_statuses`: seed fixture; GET
       `/invoices/pipeline/`; assert each column present
-- [ ] `test_pipeline_advance_status`: POST advance on `draft`; assert DB
-      record status = `approved`
+- [ ] `test_pipeline_advance_status`: POST advance on a `received` invoice;
+      assert DB record status = `parsed`
 - [ ] `test_pipeline_stuck_flag`: seed invoice with `updated_at` > 25 h
       ago; assert stuck CSS class in response
 - [ ] `test_pipeline_role_admin_ok` / `test_pipeline_role_accounting_blocked`
@@ -774,7 +922,7 @@ match the Streamlit Approve tab exactly.
 - [ ] "Recalculate" endpoint `POST /invoices/<id>/recalc/`: calls
       `calculate_charges(dm, **form_data)`; returns `line_items.html`
       partial with updated line items and totals (no page reload)
-- [ ] "Save draft": POST → `dm.update_client_invoice`; redirects back
+- [ ] "Save": POST → `dm.update_client_invoice`; redirects back
       with success toast
 - [ ] Form validation errors rendered inline via HTMX
 - [ ] Role guard: `Admin` only
@@ -788,7 +936,7 @@ match the Streamlit Approve tab exactly.
 - [ ] `test_recalc_all_extras`: all extra charges enabled; assert every
       line item description, quantity, unit_price, and total matches
       function output exactly
-- [ ] `test_save_draft_persists`: POST save; re-fetch from DataManager;
+- [ ] `test_save_persists`: POST save; re-fetch from DataManager;
       assert fields updated
 - [ ] `test_approve_role_lead_blocked`
 
@@ -817,7 +965,7 @@ download, and final approve action.
 - [ ] `GET /invoices/<id>/stamp-pdf/`: calls `stamp_pdf(path, date)`;
       returns stamped PDF as download attachment
 - [ ] "Approve" button: `POST /invoices/<id>/approve/` → saves form state
-      + sets `status=approved`; redirects to pipeline board with toast
+      + sets `status='invoiced'`; redirects to pipeline board with toast
 - [ ] Handle missing `pdf_local_path` gracefully (error message in iframe
       placeholder)
 - [ ] Move `photos/logo_smaller_2.jpg` and `photos/stamp_without_date.png`
@@ -834,7 +982,7 @@ download, and final approve action.
 - [ ] `test_stamp_pdf_attachment`: mock `stamp_pdf`; assert
       `Content-Disposition: attachment`
 - [ ] `test_approve_action_sets_status`: POST approve; assert
-      `status == "approved"` in DB
+      `status == "invoiced"` in DB
 - [ ] `test_approve_redirects_to_pipeline`: assert 302 →
       `/invoices/pipeline/`
 
@@ -856,7 +1004,8 @@ inline column filters and PDF download.
 
 **Checklist**
 - [ ] `invoices/views/processed.py`: query invoices with status ∈
-      {approved, exported_to_qb, invoiced, emailed, paid}; pagination 50/page
+      {`invoiced`, `exported_to_qb`} (the two post-approve states);
+      pagination 50/page
 - [ ] Inline column filters: client name, date range, status, QB exported
       flag; `hx-trigger="change"` updates table partial; filter state in URL
 - [ ] "View PDF" per row: HTMX GET → streams PDF in a DaisyUI modal
@@ -867,8 +1016,9 @@ inline column filters and PDF download.
 - [ ] Role guard: `Admin` + `Accounting`
 
 **Tests (`web/tests/test_invoices.py`)**
-- [ ] `test_processed_excludes_draft`: seed fixture; assert `draft` invoice
-      absent from `/invoices/processed/`
+- [ ] `test_processed_only_post_approve_statuses`: seed fixture with
+      `to_be_received` and `received` invoices; assert they are absent from
+      `/invoices/processed/`; assert an `invoiced` invoice is present
 - [ ] `test_processed_filter_by_client`
 - [ ] `test_processed_filter_date_range`
 - [ ] `test_processed_mark_emailed`: POST; assert `emailed=True` in DB
@@ -1062,7 +1212,9 @@ correctly; `ALERT_EMAILS_ENABLED=false` confirmed; tests pass.
       `checkin_notified`, and `status` from BOL records; it must never
       overwrite those fields with stale values when saving other BOL
       edits. Use targeted field updates (`dm.update_bol_record(id, {"status": ...})`)
-      not full-record overwrites.
+      not full-record overwrites. The kiosk also writes independently to
+      `pickup_registrations` and `delivery_registrations` — Django must
+      never read or write those tables.
 - [ ] **Kiosk smoke test:** while Django BOL dashboard is open, simulate a
       kiosk check-in (write a `checked_in` status directly to a test
       `bol_records` row via Supabase Studio); verify the Django inbox
@@ -1133,14 +1285,26 @@ tests pass.
 
 ---
 
-### Phase 13 — Export Tab (Pending Decision — Ask Before Starting)
+### Phase 13 — Export Tab (Standalone — Review Step Removed)
 
-> **STOP:** Before starting this phase, confirm whether the Export tab is
-> still required. The accounting dashboard already has QB CSV export
-> functionality. If the two overlap, one may be dropped.
+**Decision (confirmed):** Keep as a standalone page. The pre-export review
+step/window is removed. The Django export tab starts directly at the main
+export table.
 
-**Goal (if kept):** Select invoices, preview and download QB CSV, view
-batch history, undo.
+**Removed from the Streamlit export tab (not built in Django):**
+- Review queue filter: invoices with `status == "invoiced"` AND
+  `ready_for_export == False`
+- Edit form in that review queue: Invoice Date, Due Date, PO Number,
+  Service Number
+- "Return to Admin" button (set `status = 'ready_to_invoice'` and exit
+  the review window)
+- "Ready for Export" button (set `ready_for_export = True`)
+
+**What stays:** main export table (all exportable invoices), preview/confirm
+CSV step, CSV download, QB API invoice creation, export history + undo.
+
+**Goal:** Select invoices, preview and download QB CSV, view batch history,
+undo.
 
 **Checklist**
 - [ ] `export/views.py`: `GET /export/` → paginated list of exportable
@@ -1415,8 +1579,22 @@ checklist items added to Phase 11 and Phase 17.
 
 No code has been written. All phases are `[ ] pending`.
 
-**Next session:** Open Questions 1 and 2 remain (Export Tab decision;
-cold-storage sync retirement). After those are answered, begin Phase 1.
+**2026-12-16 — Rev 5:** Correct invoice status values confirmed and documented
+(`to_be_received`, `invoiced`, `exported_to_qb`; `draft`/`approved` are never
+written; `emailed`/`paid` are boolean fields not status strings). Phases 3, 5,
+and 6 updated with correct status references. Export tab (Phase 13) confirmed
+kept as standalone with review step removed — exact list of removed items
+documented. `cold_storage_invoices` kept as reporting snapshot — root causes of
+35-paid/134-status discrepancies documented in Decisions & Conventions.
+`web/.env` isolation strategy added. Startup guard (3-var project-ref check)
+documented. `staff` schema Supabase API exposure rule added. Django logging plan
+(stdout + `staff.invoice_audit_log`) added; `supabase_log_handler.py` not used.
+Kiosk tables `pickup_registrations` and `delivery_registrations` explicitly
+listed as off-limits in Phase 11, Section 5, and kiosk note. Phase 1 updated
+with `InvoiceAuditLog` model creation and Inco Dev test account password steps
+(test_admin, test_accounting, test_lead). Open Questions 1 and 2 closed.
+
+**Next session:** All open questions answered. Begin Phase 1.
 
 **Known risks:**
 - `data_manager.py` local JSON fallback: `USE_SUPABASE=true` required on
@@ -1439,12 +1617,15 @@ cold-storage sync retirement). After those are answered, begin Phase 1.
 
 ## 11. Open Questions
 
-1. **Export Tab (Phase 13):** Keep as a standalone page, merge into the
-   accounting dashboard, or drop?
+~~1. **Export Tab (Phase 13):** Keep as a standalone page, merge into the
+   accounting dashboard, or drop?~~ — **Answered:** Keep as standalone;
+   review step removed. See Phase 13.
 
-2. **Cold-storage sync (`scheduler/supabase_sync.py`):** This script pushes
+~~2. **Cold-storage sync (`scheduler/supabase_sync.py`):** This script pushes
    local JSON invoices to a Supabase `cold_storage_invoices` table. After
    Django writes directly to Supabase, is this table still needed, or can
-   the sync be retired?
+   the sync be retired?~~ — **Answered:** Keep as reporting snapshot; never
+   use for financial amounts (paid, owed, balance). Root causes of the
+   35-paid/134-status discrepancies documented in Decisions & Conventions.
 
 ~~3. Test Supabase project~~ — **Answered:** Inco Dev, ref `lnlwtuelhggnurskkhdj`.
