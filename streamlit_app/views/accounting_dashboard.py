@@ -1477,11 +1477,12 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                         ):
                             _qb_cust_id = dm.get_qb_customer_id(ci.get("client_name", ""))
                             _qb_lookup_err = None
-                            if not _qb_cust_id and ci.get("qbo_invoice_id"):
+                            _debug_qbo_inv_id = ci.get("qbo_invoice_id")
+                            if not _qb_cust_id and _debug_qbo_inv_id:
                                 # Cache miss — look up CustomerRef directly from the QBO invoice
                                 try:
                                     from integrations.qbo_invoices import get_invoice as _get_qbo_inv
-                                    _qbo_inv_data = _get_qbo_inv(_qbo_client, ci["qbo_invoice_id"])
+                                    _qbo_inv_data = _get_qbo_inv(_qbo_client, _debug_qbo_inv_id)
                                     _qb_cust_id = _qbo_inv_data.get("CustomerRef", {}).get("value")
                                     if _qb_cust_id:
                                         dm.set_qb_customer_id(ci.get("client_name", ""), _qb_cust_id)
@@ -1491,9 +1492,8 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                                     _qb_lookup_err = str(_le)
                             if not _qb_cust_id:
                                 st.error(
-                                    "No QuickBooks customer ID on file."
-                                    + (f" (lookup error: {_qb_lookup_err})" if _qb_lookup_err else
-                                       " Export this invoice via the QB API path first.")
+                                    f"No QuickBooks customer ID on file. qbo_invoice_id={_debug_qbo_inv_id!r}"
+                                    + (f" | lookup error: {_qb_lookup_err}" if _qb_lookup_err else "")
                                 )
                             else:
                                 try:
