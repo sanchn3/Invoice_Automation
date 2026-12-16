@@ -1476,6 +1476,16 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                             width="stretch",
                         ):
                             _qb_cust_id = dm.get_qb_customer_id(ci.get("client_name", ""))
+                            if not _qb_cust_id and ci.get("qbo_invoice_id"):
+                                # Cache miss — look up CustomerRef directly from the QBO invoice
+                                try:
+                                    from integrations.qbo_invoices import get_invoice as _get_qbo_inv
+                                    _qbo_inv_data = _get_qbo_inv(_qbo_client, ci["qbo_invoice_id"])
+                                    _qb_cust_id = _qbo_inv_data.get("CustomerRef", {}).get("value")
+                                    if _qb_cust_id:
+                                        dm.set_qb_customer_id(ci.get("client_name", ""), _qb_cust_id)
+                                except Exception:
+                                    pass
                             if not _qb_cust_id:
                                 st.error(
                                     "No QuickBooks customer ID on file. "
