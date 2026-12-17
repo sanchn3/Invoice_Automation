@@ -1476,24 +1476,40 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                             width="stretch",
                         ):
                             _qb_cust_id = dm.get_qb_customer_id(ci.get("client_name", ""))
-                            _qb_lookup_err = None
-                            _debug_qbo_inv_id = ci.get("qbo_invoice_id")
-                            if not _qb_cust_id and _debug_qbo_inv_id:
-                                # Cache miss — look up CustomerRef directly from the QBO invoice
+                            _resolved_qbo_inv_id = ci.get("qbo_invoice_id")
+                            if not _qb_cust_id and _resolved_qbo_inv_id:
+                                # Cache miss — try fetching CustomerRef from the stored QBO invoice ID
+                                from integrations.qbo_invoices import (
+                                    get_invoice as _get_qbo_inv,
+                                    find_by_doc_number as _find_qbo_inv,
+                                )
                                 try:
-                                    from integrations.qbo_invoices import get_invoice as _get_qbo_inv
-                                    _qbo_inv_data = _get_qbo_inv(_qbo_client, _debug_qbo_inv_id)
+                                    _qbo_inv_data = _get_qbo_inv(_qbo_client, _resolved_qbo_inv_id)
                                     _qb_cust_id = _qbo_inv_data.get("CustomerRef", {}).get("value")
                                     if _qb_cust_id:
                                         dm.set_qb_customer_id(ci.get("client_name", ""), _qb_cust_id)
-                                    else:
-                                        _qb_lookup_err = "QBO invoice has no CustomerRef."
-                                except Exception as _le:
-                                    _qb_lookup_err = str(_le)
+                                except Exception:
+                                    # Stored ID is stale — try finding by invoice DocNumber
+                                    _doc = ci.get("quickbooks_invoice_number", "")
+                                    if _doc:
+                                        try:
+                                            _found = _find_qbo_inv(_qbo_client, _doc)
+                                            if _found:
+                                                _resolved_qbo_inv_id = _found["Id"]
+                                                _qb_cust_id = (_found.get("CustomerRef") or {}).get("value")
+                                                if _qb_cust_id:
+                                                    dm.set_qb_customer_id(ci.get("client_name", ""), _qb_cust_id)
+                                                # Update stored invoice ID so it's correct going forward
+                                                dm.update_client_invoice(cid, {
+                                                    "qbo_invoice_id" : _resolved_qbo_inv_id,
+                                                    "qbo_sync_token" : _found.get("SyncToken", "0"),
+                                                })
+                                        except Exception:
+                                            pass
                             if not _qb_cust_id:
                                 st.error(
-                                    f"No QuickBooks customer ID on file. qbo_invoice_id={_debug_qbo_inv_id!r}"
-                                    + (f" | lookup error: {_qb_lookup_err}" if _qb_lookup_err else "")
+                                    "No QuickBooks customer ID on file and could not resolve it from QBO. "
+                                    "Check that the invoice exists in QuickBooks."
                                 )
                             else:
                                 try:
@@ -1502,7 +1518,7 @@ def render(dm: DataManager, alert_manager: AlertManager | None = None) -> None:
                                     )
                                     _pmt = _qbo_create_payment(
                                         _qbo_client,
-                                        qbo_invoice_id=ci["qbo_invoice_id"],
+                                        qbo_invoice_id=_resolved_qbo_inv_id,
                                         customer_id   =_qb_cust_id,
                                         amount        =float(_pay_amt),
                                         txn_date      =_pay_date.isoformat(),
